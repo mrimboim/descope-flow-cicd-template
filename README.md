@@ -20,17 +20,15 @@ It provides two capabilities:
 
 ### Why this exists
 
-Importing a single flow directly into another project breaks its connector references —
-the source flow carries the *source* project's connector IDs, which don't exist in the
-target, so the connector steps get deselected on import.
+Importing a single flow with the console or the older `/v2/mgmt/flow/import` API (used by
+`descope flow import` and the SDKs) breaks its connector references and **drops its role
+references**: the flow carries the *source* project's IDs, which don't exist in the target.
 
-A **full project snapshot import** runs Descope's reference-mapping pass and rebinds
-connector references correctly — but it also carries everything else (connectors,
-settings, etc.) from the source, which you do **not** want to push downstream.
-
-This pipeline imports the **target's own snapshot** with only the **flows swapped in**.
-The mapping pass runs (so connector references rebind onto the target's connectors), and
-nothing else in the target changes.
+This pipeline deploys each flow with **`POST /v1/mgmt/flow` (SetFlow)**, the per-flow API
+the Terraform provider uses. SetFlow reads the flow's `references` (connector/role
+name → source ID) and rebinds every reference onto the target's entity **with the same
+name**. Only the flows being promoted are written; connectors, roles, styles, widgets and
+settings in the target are never exported, re-imported or touched.
 
 ### The two-step, PR-gated model
 
@@ -39,56 +37,57 @@ from the source project and commits **only those flow files** into `flows/<targe
 then opens a pull request. The PR diff is exactly which flow definitions will change.
 Nothing is imported yet.
 
-**Step 2 — Deploy** (`Flows 2 — Deploy: …`, runs automatically on merge): when the PR
-merges to `main`, this exports a fresh snapshot of the target, overlays the merged flows
-from `flows/<target>/`, validates, and imports. If validation fails (broken reference /
-missing secret) it aborts and imports nothing.
+**Step 2 — Deploy** (`Flows 2 — Deploy: …`, runs automatically on merge): for every flow
+the merge changed under `flows/<target>/`, `scripts/deploy-flows.sh`:
+
+1. converts the snapshot folder to a single flow JSON (`descope flow convert`, which puts
+   `references` at the top level where SetFlow reads them);
+2. runs a **pre-flight** against the target: every referenced connector and role must exist
+   by name, every subflow must exist in the target or be part of the same deploy, every
+   connector task must be listed in `references`, and each flow must be under 4 MiB. If
+   anything fails, **nothing is imported**;
+3. imports each flow with SetFlow, then reads it back and checks every connector ID now
+   belongs to the target.
+
+Run **Flows 2** manually with `dry_run: true` to only run the pre-flight, or with
+`flows: all` / a list to redeploy specific flows.
 
 ```
 Dev ──[Flows 1: Open PR]──▶ PR (flows/staging/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Staging
 Staging ──[Flows 1: Open PR]──▶ PR (flows/production/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Production
 ```
 
-The tracked directories `flows/staging/` and `flows/production/` are the managed flow set
-for each environment. The deploy step only **adds/updates** those flows in the target; it
-never deletes other flows, and it never touches connectors.
+The deploy only **adds/updates** flows; it never deletes flows (a flow removed from git is
+reported as a warning) and never touches connectors.
 
-### How secrets work
+### Why the pre-flight matters
 
-The key idea: **snapshots are "config without secrets."** When Descope exports a snapshot,
-it includes the *configuration* of connectors, OAuth providers, and outbound apps (names,
-URLs, auth type, etc.) but **strips out the secret values** (API keys, client secrets,
-bearer tokens). Secrets are never written to an export, a git repo, or a CI log. So every
-snapshot is structurally complete but has "holes" where the secret values would go.
+SetFlow does **not** fail on a reference it can't resolve (tested Nov 30, 2026):
 
-At import time, Descope fills those holes in this order of precedence:
+| Reference in the flow | Exists in target by name | Missing in target |
+| --- | --- | --- |
+| Connector | rebound to target ID | **kept as the source ID** (dangling, fails at runtime) |
+| Role | rebound to target ID | **silently removed** from the step |
+| Subflow | — | accepted as-is |
 
-1. **Already present in the target → preserved.** If the connector already exists in the
-   destination project with its secret set, import keeps it — it does **not** blank it
-   out. This is the case that matters here: the deploy step imports the target's own
-   snapshot, so every connector already exists with its secret and they all stay put. In
-   the normal case you supply **no** secrets.
-2. **Supplied at import time → used / overrides.** You can pass secret values via
-   `inputSecrets` (API) / `--secrets-input` (CLI), for secrets that are *new* to the
-   target or a deliberate rotation.
-3. **Needed but absent and not supplied → flagged as missing.** `validate` returns a
-   `missingSecrets` list and the deploy aborts with the exact template to fill.
+So connector and role **names** must match across environments, and the pre-flight is what
+turns a silent mismatch into a failed job.
 
-#### The secrets-input format
+### Secrets
 
-```json
-{
-  "connector-<connectorId>": { "name": "My HTTP Connector", "secrets": { "bearerToken": "..." } },
-  "oauthprovider-<id>":      { "name": "Google",            "secrets": { "clientSecret": "..." } },
-  "outboundapp-<id>":        { "name": "My Outbound App",   "secrets": { "clientSecret": "..." } }
-}
-```
+The deploy never writes connectors, so connector secrets are never needed and the old
+`*_CONNECTOR_SECRETS` repository secrets are no longer used. Create a connector in the
+target (same name) before promoting a flow that uses it.
 
-That JSON lives in the `STAGING_CONNECTOR_SECRETS` / `PRODUCTION_CONNECTOR_SECRETS` GitHub
-secret; the deploy workflow passes it as `--secrets-input` to both `validate` and `import`.
-You usually leave these empty — because the deploy re-imports the target's own snapshot,
-existing secrets are preserved. Only populate them if a promoted flow introduces a
-brand-new connector.
+### Behaviour to know about
+
+- Every import upgrades the flow's screens to the current `componentsVersion` and drops
+  keys Descope doesn't know (e.g. `inputsMetadata`). A re-export will therefore differ
+  from git on those fields. This is the same for snapshot, Terraform and console imports.
+- There is no transaction across flows. If flow 3 of 5 fails to import, flows 1–2 are
+  already live; the job summary lists them.
+- Source flows are exported with `--no-assets`, so images stay inline in the flow JSON
+  rather than as `asset:` references.
 
 ---
 
@@ -115,8 +114,6 @@ brand-new connector.
 | `DEV_MANAGEMENT_KEY` | optional | Management key scoped to dev |
 | `STAGING_MANAGEMENT_KEY` | optional | Management key scoped to staging |
 | `PRODUCTION_MANAGEMENT_KEY` | optional | Management key scoped to production |
-| `STAGING_CONNECTOR_SECRETS` | optional | Connector secrets JSON for staging (see "How secrets work") |
-| `PRODUCTION_CONNECTOR_SECRETS` | optional | Connector secrets JSON for production |
 
 If one key reaches all projects, just set `MANAGEMENT_KEY`. You can find a project's ID in
 [Project Settings](https://app.descope.com/settings/project) and create a management key in
@@ -135,6 +132,8 @@ deploy only runs after the PR merges.
 
 > Optional extra gate: create a `production` Environment with required reviewers and set
 > `environment_name: production` in `flows-deploy-prod.yml` to also gate the import step.
+> The deploy uses the management key for `GET/POST /v1/mgmt/flow`, `GET /v1/mgmt/connector/all`,
+> `GET /v1/mgmt/role/all` and `POST /v1/mgmt/flow/list` on the target project.
 
 ---
 
@@ -149,16 +148,6 @@ deploy only runs after the PR merges.
 
 Tip: find flow IDs with `descope flow list -j` against the source project, or read them from
 the `flows/<target>/` directory once it exists.
-
-### ⚠️ Validate this before relying on it
-
-The reference-mapping in the deploy step rebinds a promoted flow onto the target's
-connectors **by matching connector names**. This works cleanly when the same connector has
-the **same name** across dev / staging / production (the normal case when environments share
-snapshot lineage). Before trusting this for production, do one dry run: promote a single
-flow that uses a connector dev → staging, merge, then open it in the staging console and
-confirm the connector step is still wired up. If `validate` reports a broken reference, the
-connector names differ between environments — align them and re-run.
 
 ---
 
@@ -187,7 +176,7 @@ in place.
 | `flows-deploy-staging.yml` | Step 2: import merged flows into staging |
 | `flows-deploy-prod.yml` | Step 2: import merged flows into production |
 | `flows-open-pr.yml` | Reusable engine for Step 1 |
-| `flows-deploy.yml` | Reusable engine for Step 2 |
+| `flows-deploy.yml` | Reusable engine for Step 2 (calls `scripts/deploy-flows.sh`) |
 | `update-staging.yml` | Full-snapshot export of staging → PR |
 | `deploy-production.yml` | Full-snapshot import into production on merge |
 | `create-pullreq.yml` | Reusable full-snapshot export → PR |

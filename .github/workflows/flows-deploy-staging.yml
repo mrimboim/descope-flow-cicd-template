@@ -6,6 +6,15 @@ on:
     paths:
       - 'flows/staging/**'
   workflow_dispatch:
+    inputs:
+      flows:
+        description: "'all' or a comma-separated list of flow IDs"
+        required: true
+        default: 'all'
+      dry_run:
+        description: 'Pre-flight only, import nothing'
+        type: boolean
+        default: false
 
 jobs:
   deploy:
@@ -13,8 +22,9 @@ jobs:
     with:
       target_project_id: ${{ vars.STAGING_PROJECT_ID }}
       target_key: staging
+      flows: ${{ github.event_name == 'workflow_dispatch' && inputs.flows || 'changed' }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
       environment_name: ''
       descope_base_url: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
     secrets:
       target_management_key: ${{ secrets.STAGING_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY }}
-      connector_secrets: ${{ secrets.STAGING_CONNECTOR_SECRETS }}

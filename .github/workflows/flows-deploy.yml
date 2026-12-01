@@ -1,8 +1,12 @@
 name: '[Reusable] Deploy Promoted Flows'
 
 # Step 2 of the PR-gated flow promotion. Runs after a promotion PR merges.
-# Exports a fresh snapshot of TARGET (preserving its connectors/settings), overlays
-# the merged flows from `flows/<target_key>/`, validates, then imports.
+#
+# Per-flow deploy: each changed flow under `flows/<target_key>/` is imported on its
+# own with POST /v1/mgmt/flow (SetFlow), which rebinds connector and role references
+# onto the target's entities by name. The target's snapshot is never exported or
+# re-imported, so nothing else in the target is touched and the 4 MiB snapshot
+# request limit only applies per flow. See scripts/deploy-flows.sh.
 
 on:
   workflow_call:
@@ -15,6 +19,16 @@ on:
         description: 'Target slug; reads managed flows from flows/<target_key>/'
         required: true
         type: string
+      flows:
+        description: "'changed' (flows changed by the triggering push), 'all', or a comma-separated list of flow IDs"
+        required: false
+        type: string
+        default: 'changed'
+      dry_run:
+        description: 'Run the pre-flight check only; import nothing'
+        required: false
+        type: boolean
+        default: false
       environment_name:
         description: 'Optional GitHub Environment to run under (extra approval gate / env secrets)'
         required: false
@@ -26,7 +40,7 @@ on:
         type: string
         default: 'https://api.descope.com'
       descopecli_version:
-        description: 'The version of the descope CLI tool to use'
+        description: 'The version of the descope CLI tool to use (only `flow convert` is used)'
         required: false
         type: string
         default: 'v0.8.14'
@@ -34,9 +48,6 @@ on:
       target_management_key:
         description: 'A management key with access to the target project'
         required: true
-      connector_secrets:
-        description: 'Optional JSON (secrets-input format) with secrets for the target'
-        required: false
 
 jobs:
   deploy:
@@ -46,129 +57,52 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Descope CLI
         uses: descope/descopecli/.github/actions/install@main
         with:
           version: ${{ inputs.descopecli_version }}
 
-      - name: Export fresh snapshot from target project
-        env:
-          DESCOPE_MANAGEMENT_KEY: ${{ secrets.target_management_key }}
-          DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
-        run: |
-          set -euo pipefail
-          echo "Exporting snapshot from TARGET project ${{ inputs.target_project_id }}"
-          rm -rf ./_target
-          mkdir -p ./_target
-          descope project snapshot export "${{ inputs.target_project_id }}" --path ./_target
-
-      - name: Overlay merged flows into target snapshot
+      - name: Select flows to deploy
+        id: select
         env:
           TARGET_KEY: ${{ inputs.target_key }}
+          FLOWS: ${{ inputs.flows }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          SRC="flows/${TARGET_KEY}"
-          if [ ! -d "$SRC" ]; then
-            echo "::error::No managed flows directory at $SRC"
-            exit 1
-          fi
-          mkdir -p ./_target/flows
-          echo "Applying managed flows from $SRC"
-          for d in "$SRC"/*/; do
-            name="$(basename "$d")"
-            echo "  - $name"
-            rm -rf "./_target/flows/$name"
-            cp -R "$d" "./_target/flows/$name"
-          done
-          echo "Target flows after overlay:"
-          ls -1 ./_target/flows
-
-      - name: Rebuild flows manifest
-        # The importer reads flows/flows.json to know which flow directories exist.
-        # Overlaying a brand-new flow adds its folder but not its entry, so it would
-        # be ignored on import. Rebuild the manifest from the directories present so
-        # newly promoted flows are actually registered in the target project.
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          cd ./_target/flows
-          IDS_FILE="$(mktemp)"
-          for d in */; do
-            name="${d%/}"
-            [ -d "$name" ] || continue
-            printf '%s\n' "$name" >> "$IDS_FILE"
-          done
-          sort -o "$IDS_FILE" "$IDS_FILE"
-          jq -R -s 'split("\n") | map(select(length > 0)) | {flows: .}' "$IDS_FILE" > flows.json
-          echo "Rebuilt flows/flows.json:"
-          cat flows.json
-
-
-      - name: Prepare connector secrets file
-        id: secrets
-        env:
-          CONNECTOR_SECRETS: ${{ secrets.connector_secrets }}
-        run: |
-          set -euo pipefail
-          SECRETS_FILE="$(mktemp)"
-          if [ -n "${CONNECTOR_SECRETS:-}" ]; then
-            printf '%s' "$CONNECTOR_SECRETS" > "$SECRETS_FILE"
+          DIR="flows/${TARGET_KEY}"
+          if [ "$FLOWS" = "all" ]; then
+            IDS="$(find "$DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)"
+          elif [ "$FLOWS" = "changed" ]; then
+            if [ -z "${BEFORE:-}" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              echo "::error::No previous commit to diff against; re-run with flows=all or a list"
+              exit 1
+            fi
+            IDS="$(git diff --name-only "$BEFORE" "$AFTER" -- "$DIR" \
+              | awk -F/ 'NF>=3 {print $3}' | sort -u \
+              | while read -r id; do [ -d "$DIR/$id" ] && echo "$id"; done || true)"
+            # Flows deleted from git are reported but NOT deleted from the target.
+            git diff --name-only --diff-filter=D "$BEFORE" "$AFTER" -- "$DIR" \
+              | awk -F/ 'NF>=3 {print $3}' | sort -u \
+              | while read -r id; do [ -d "$DIR/$id" ] || echo "::warning::Flow '$id' was removed from git; it is NOT deleted from the target"; done || true
           else
-            printf '{}' > "$SECRETS_FILE"
+            IDS="$(echo "$FLOWS" | tr ',' '\n' | xargs -n1)"
           fi
-          echo "file=$SECRETS_FILE" >> "$GITHUB_OUTPUT"
+          echo "Flows to deploy:"; echo "${IDS:-<none>}"
+          { echo "ids<<EOF"; echo "$IDS"; echo "EOF"; } >> "$GITHUB_OUTPUT"
 
-      - name: Validate modified target snapshot
+      - name: Pre-flight and import (SetFlow per flow)
+        if: ${{ steps.select.outputs.ids != '' }}
         env:
           DESCOPE_MANAGEMENT_KEY: ${{ secrets.target_management_key }}
           DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
-        run: |
-          set +e
-          MISSING="$(mktemp)"
-          FAILURES="$(mktemp)"
-          descope project snapshot validate "${{ inputs.target_project_id }}" \
-            --path ./_target \
-            --secrets-input "${{ steps.secrets.outputs.file }}" \
-            --secrets-output "$MISSING" \
-            --failures-output "$FAILURES"
-          result=$?
-          if [ "$result" = "2" ]; then
-            {
-              echo "## Deploy aborted — validation failed"
-              echo "Nothing was imported."
-            } >> "$GITHUB_STEP_SUMMARY"
-            if [ -s "$FAILURES" ]; then
-              {
-                echo "### Failures"
-                sed -e 's/^/- /' "$FAILURES"
-              } >> "$GITHUB_STEP_SUMMARY"
-            fi
-            if [ -s "$MISSING" ]; then
-              {
-                echo "### Missing secrets"
-                echo "Add these to the target's connector_secrets value, then re-run:"
-                echo '```json'
-                cat "$MISSING"
-                echo '```'
-              } >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-          exit $result
-
-      - name: Import modified snapshot into target
-        env:
-          DESCOPE_MANAGEMENT_KEY: ${{ secrets.target_management_key }}
-          DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          IDS: ${{ steps.select.outputs.ids }}
         run: |
           set -euo pipefail
-          echo "Importing modified snapshot into TARGET project ${{ inputs.target_project_id }}"
-          descope project snapshot import "${{ inputs.target_project_id }}" \
-            --path ./_target \
-            --secrets-input "${{ steps.secrets.outputs.file }}"
-          {
-            echo "## Deploy complete"
-            echo "Imported managed flows from \`flows/${{ inputs.target_key }}/\` into \`${{ inputs.target_project_id }}\`."
-            echo "Connectors and other settings in the target were left in place."
-          } >> "$GITHUB_STEP_SUMMARY"
+          # shellcheck disable=SC2086
+          bash scripts/deploy-flows.sh "${{ inputs.target_project_id }}" "flows/${{ inputs.target_key }}" $IDS

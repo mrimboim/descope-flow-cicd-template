@@ -91,7 +91,7 @@ jobs:
           echo "Exporting snapshot from SOURCE project ${{ inputs.source_project_id }}"
           rm -rf ./_source
           mkdir -p ./_source
-          descope project snapshot export "${{ inputs.source_project_id }}" --path ./_source
+          descope project snapshot export "${{ inputs.source_project_id }}" --path ./_source --no-assets
           if [ ! -d ./_source/flows ]; then
             echo "::error::Source snapshot has no flows directory — nothing to promote"
             exit 1
