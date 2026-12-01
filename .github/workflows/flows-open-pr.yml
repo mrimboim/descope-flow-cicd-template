@@ -1,8 +1,11 @@
 name: '[Reusable] Open Flow Promotion PR'
 
 # Step 1 of the PR-gated flow promotion.
-# Exports the chosen flows from SOURCE and commits ONLY those flow files into the
-# tracked directory `flows/<target_key>/`, then opens a pull request. The PR diff
+# Copies the chosen flows into the tracked directory `flows/<target_key>/` and opens
+# a pull request. The source is either a live project export (`source_project_id`,
+# used for Dev -> UAT, since Dev is authored in the console) or another tracked
+# directory in git (`source_dir`, used for UAT -> Prod, so Prod receives exactly the
+# flow files that were reviewed and deployed to UAT). The PR diff
 # shows exactly which flow definitions will change. Nothing is imported here —
 # the deploy workflow (flows-deploy.yml) handles that when the PR is merged.
 #
@@ -18,9 +21,15 @@ on:
   workflow_call:
     inputs:
       source_project_id:
-        description: 'Descope project to export flows FROM'
-        required: true
+        description: 'Descope project to export flows FROM. With source_dir, only used to check that this project still matches git'
+        required: false
         type: string
+        default: ''
+      source_dir:
+        description: 'Copy flows from this tracked directory in git (e.g. flows/staging) instead of exporting a project'
+        required: false
+        type: string
+        default: ''
       target_key:
         description: "Target slug; flows are committed under flows/<target_key>/ (e.g. staging, production)"
         required: true
@@ -72,8 +81,8 @@ on:
         default: 'v0.8.14'
     secrets:
       source_management_key:
-        description: 'A management key with access to the source project'
-        required: true
+        description: 'Management key for source_project_id (export, or the read-only match check with source_dir)'
+        required: false
       target_management_key:
         description: 'Optional: management key for target_project_id (drift warning only, read-only use)'
         required: false
@@ -95,7 +104,20 @@ jobs:
         with:
           version: ${{ inputs.descopecli_version }}
 
+      - name: Check inputs
+        env:
+          SOURCE_DIR: ${{ inputs.source_dir }}
+          SOURCE_PROJECT: ${{ inputs.source_project_id }}
+        run: |
+          if [ -z "$SOURCE_DIR" ] && [ -z "$SOURCE_PROJECT" ]; then
+            echo "::error::Set source_project_id (export a project) or source_dir (copy from git)"; exit 1
+          fi
+          if [ -n "$SOURCE_DIR" ] && [ ! -d "$SOURCE_DIR" ]; then
+            echo "::error::$SOURCE_DIR does not exist in this branch"; exit 1
+          fi
+
       - name: Export flows from source project
+        if: ${{ inputs.source_dir == '' }}
         env:
           DESCOPE_MANAGEMENT_KEY: ${{ secrets.source_management_key }}
           DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
@@ -111,6 +133,25 @@ jobs:
           fi
           echo "Flows available in source:"
           ls -1 ./_source/flows
+
+      # Promoting from git: make sure the source environment still runs what git says,
+      # i.e. what's being promoted is what was actually tested there.
+      - name: Check the source still matches git
+        id: srcdrift
+        if: ${{ inputs.source_dir != '' && inputs.source_project_id != '' }}
+        continue-on-error: true
+        env:
+          DESCOPE_MANAGEMENT_KEY: ${{ secrets.source_management_key }}
+          DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
+          FLOWS: ${{ inputs.flows }}
+          SOURCE_DIR: ${{ inputs.source_dir }}
+        run: |
+          set -uo pipefail
+          SEL=(); [ "$FLOWS" != "all" ] && SEL=(--flows "$FLOWS")
+          python3 scripts/flowctl.py drift --project "${{ inputs.source_project_id }}" \
+            --dir "$SOURCE_DIR" "${SEL[@]}" > /tmp/srcdrift.md || true
+          cat /tmp/srcdrift.md
+          if grep -qE '\*\*differs\*\*|missing from target' /tmp/srcdrift.md; then echo "drifted=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Check the target for changes made outside git
         id: drift
@@ -134,13 +175,15 @@ jobs:
           FLOWS: ${{ inputs.flows }}
           TARGET_KEY: ${{ inputs.target_key }}
           ALLOW_DELETE: ${{ inputs.allow_delete }}
+          SOURCE_DIR: ${{ inputs.source_dir }}
         run: |
           set -euo pipefail
           SEL=(--flows "$FLOWS"); [ "$FLOWS" = "all" ] && SEL=(--all)
           DEL=(); [ "$ALLOW_DELETE" = "true" ] && DEL=(--allow-delete)
+          SRC=(--source-snapshot ./_source); [ -n "$SOURCE_DIR" ] && SRC=(--source-dir "$SOURCE_DIR")
           # copies the selected flow folders, auto-adds subflows they call that aren't
           # managed yet, and stages deletions; fails (no PR) on unresolvable problems
-          python3 scripts/flowctl.py stage --source-snapshot ./_source --dir "flows/$TARGET_KEY" \
+          python3 scripts/flowctl.py stage "${SRC[@]}" --dir "flows/$TARGET_KEY" \
             "${SEL[@]}" "${DEL[@]}" --out /tmp/staged.md
           rm -rf ./_source
 
@@ -200,7 +243,8 @@ jobs:
         env:
           TARGET_KEY: ${{ inputs.target_key }}
           TARGET_LABEL: ${{ inputs.target_label || inputs.target_key }}
-          SOURCE_PROJECT: ${{ inputs.source_project_id }}
+          SOURCE: ${{ inputs.source_dir != '' && format('`{0}` in git (as deployed to {1})', inputs.source_dir, inputs.source_project_id || 'the source') || format('project `{0}` (live export)', inputs.source_project_id) }}
+          SRC_DRIFTED: ${{ steps.srcdrift.outputs.drifted }}
           FLOWS: ${{ inputs.flows }}
           INLINE: ${{ inputs.visual_diffs && inputs.inline_pr_images }}
           REPO: ${{ github.repository }}
@@ -211,7 +255,7 @@ jobs:
           cat > "$BODY" << EOF
           ### Flow promotion
 
-          - **Source project:** \`$SOURCE_PROJECT\`
+          - **Source:** $SOURCE
           - **Target:** \`$TARGET_LABEL\`
           - **Flows:** \`$FLOWS\`
 
@@ -225,6 +269,18 @@ jobs:
           EOF
 
           cat /tmp/staged.md >> "$BODY"
+          if [ "${SRC_DRIFTED:-}" = "true" ]; then
+            {
+              echo ""
+              echo "> [!WARNING]"
+              echo "> The source environment no longer matches git for some of these flows, so what"
+              echo "> this PR promotes is **not exactly what is running there**. Usually someone edited"
+              echo "> the flow in the console after it was deployed. Sync it into git first"
+              echo "> (**Flows 0 — Sync from target**) if that change should go forward too."
+              echo ""
+              cat /tmp/srcdrift.md
+            } >> "$BODY"
+          fi
           if [ "${DRIFTED:-}" = "true" ]; then
             {
               echo ""

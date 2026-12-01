@@ -32,10 +32,19 @@ settings in the target are never exported, re-imported or touched.
 
 ### The two-step, PR-gated model
 
-**Step 1 — Open PR** (`Flows 1 — Open PR: …`, run manually): exports the source project
-(`--no-assets`), and `scripts/flowctl.py stage` copies **only the chosen flows** into
-`flows/<target>/`, then opens a pull request. The PR diff is exactly which flow
-definitions will change. Nothing is imported yet. Staging also:
+**Step 1 — Open PR** (`Flows 1 — Open PR: …`, run manually): `scripts/flowctl.py stage`
+copies **only the chosen flows** into `flows/<target>/`, then opens a pull request. The PR
+diff is exactly which flow definitions will change. Nothing is imported yet. Where the
+flows come from depends on the hop:
+
+- **Dev → Staging:** from a live export of the Dev project (`--no-assets`). Dev is where
+  flows are built in the console, so this is the point where they first enter git.
+- **Staging → Production:** from `flows/staging/` **in git**, not from the live Staging
+  project. Production receives exactly the files that were reviewed and deployed to
+  Staging. The PR warns if live Staging no longer matches git (someone edited a flow in the
+  console after it was deployed), because that edit would not be carried forward.
+
+Staging also:
 
 - **adds subflows automatically** when a chosen flow calls a subflow that isn't managed yet;
 - **stages deletions** when `allow_delete` is ticked and a chosen flow no longer exists in
@@ -54,7 +63,7 @@ Flows already identical to git in the target are skipped, so re-runs are no-ops.
 
 ```
 Dev ──[Flows 1: Open PR]──▶ PR (flows/staging/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Staging
-Staging ──[Flows 1: Open PR]──▶ PR (flows/production/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Production
+flows/staging/ (git) ─[Flows 1: Open PR]─▶ PR (flows/production/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Production
                          ▲                                                   │
                          └──── [Flows 0: Sync from target] ◀── console hotfix ┘
 ```
@@ -89,12 +98,15 @@ committed version is fine, so rollbacks and re-runs after a failed deploy work.
 
 ### Deletes, renames, rollback
 
-- **Delete:** delete the flow in the source, run Flows 1 with that flow ID and
+- **Delete:** delete the flow in the source (for Production: once the delete has been
+  promoted to Staging, so it's gone from `flows/staging/`), run Flows 1 with that flow ID and
   `allow_delete`; the PR removes its folder. The deploy deletes it only if the repository
   variable `ALLOW_FLOW_DELETES_STAGING` / `ALLOW_FLOW_DELETES_PRODUCTION` is `true`
   (otherwise it fails and writes nothing; set the variable and re-run the job).
-- **Rename (display name):** an ordinary change.
-- **Rename (flow ID):** Descope has no ID rename; it is a new flow plus a delete. Promote
+- **Rename:** change the flow's **display name** and keep its ID. That's an ordinary
+  change. Treat flow IDs as permanent: apps load flows by ID (`flowId="sign-up-or-in"`),
+  so a new ID breaks every app that uses the old one.
+- **If an ID does change anyway:** Descope has no ID rename; it is a new flow plus a delete. Promote
   the new ID, every flow that calls it, and the old ID (with `allow_delete`) **in one PR**.
   The deploy refuses to delete the old ID while any target flow still calls it.
 - **Rollback:** revert the promotion commit in a PR and merge; the deploy re-imports the
@@ -173,8 +185,9 @@ deploy only runs after the PR merges.
    - **flows** — a single flow ID, a comma-separated list (e.g. `sign-up-or-in,reset-password`), or `all`.
 2. A PR is opened against `main` with the flow diff under `flows/staging/`. Review it.
 3. Approve & merge. **Flows 2 — Deploy: Staging** runs automatically and imports into staging.
-4. To go to production, repeat with **Flows 1 — Open PR: Staging → Production**, review the
-   `flows/production/` diff, merge, and **Flows 2 — Deploy: Production** imports into prod.
+4. To go to production, run **Flows 1 — Open PR: Staging → Production**. It copies the
+   chosen flows from `flows/staging/` in git (no export), so review the `flows/production/`
+   diff, merge, and **Flows 2 — Deploy: Production** imports into prod.
 
 Tip: find flow IDs with `descope flow list -j` against the source project, or read them from
 the `flows/<target>/` directory once it exists.
@@ -202,7 +215,7 @@ in place.
 | Workflow | Purpose |
 | --- | --- |
 | `flows-pr-dev-to-staging.yml` | Step 1: open a PR promoting flows dev → staging |
-| `flows-pr-staging-to-prod.yml` | Step 1: open a PR promoting flows staging → production |
+| `flows-pr-staging-to-prod.yml` | Step 1: open a PR promoting flows staging → production, copied from `flows/staging/` in git |
 | `flows-deploy-staging.yml` | Step 2: import merged flows into staging |
 | `flows-deploy-prod.yml` | Step 2: import merged flows into production |
 | `flows-open-pr.yml` | Reusable engine for Step 1 |

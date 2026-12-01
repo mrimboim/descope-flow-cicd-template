@@ -419,7 +419,10 @@ def apply(p, api):
 
 # ----------------------------------------------------------------------------- stage command
 def stage(args):
-    """Step 1 (open PR): copy flows from a source snapshot export into the managed dir.
+    """Step 1 (open PR): copy flows into the managed dir, either from a source
+    snapshot export (--source-snapshot, e.g. Dev -> UAT) or from another managed dir
+    in git (--source-dir, e.g. flows/staging -> flows/production, so Prod gets exactly
+    what was reviewed and deployed to UAT).
 
     - a selected flow that no longer exists in the source is staged as a DELETE
       (its folder is removed) when --allow-delete is set, otherwise it's an error
@@ -428,8 +431,12 @@ def stage(args):
     - subflows a staged flow calls that aren't managed yet are added automatically
     """
     import shutil
-    src = os.path.join(args.source_snapshot, "flows")
+    if bool(args.source_snapshot) == bool(args.source_dir):
+        sys.exit("stage: pass exactly one of --source-snapshot or --source-dir")
+    src = args.source_dir.rstrip("/") if args.source_dir else os.path.join(args.source_snapshot, "flows")
     d = args.dir.rstrip("/")
+    if os.path.abspath(src) == os.path.abspath(d):
+        sys.exit("stage: source and --dir are the same directory")
     os.makedirs(d, exist_ok=True)
     in_src = {x for x in os.listdir(src) if os.path.isdir(os.path.join(src, x))}
     managed = flow_ids_in(d)
@@ -512,6 +519,7 @@ def main():
     ap.add_argument("command", choices=["plan", "apply", "drift", "stage"])
     ap.add_argument("--project")
     ap.add_argument("--source-snapshot", help="stage: path of a `descope project snapshot export`")
+    ap.add_argument("--source-dir", help="stage: another managed flows dir in git, e.g. flows/staging")
     ap.add_argument("--out", help="stage: write the markdown log here")
     ap.add_argument("--dir", required=True, help="managed flows dir, e.g. flows/production")
     ap.add_argument("--before")
@@ -528,7 +536,7 @@ def main():
         sys.exit(stage(a))
     if not a.project:
         sys.exit("--project is required")
-    key =os.environ.get("DESCOPE_MANAGEMENT_KEY") or sys.exit("DESCOPE_MANAGEMENT_KEY is required")
+    key = os.environ.get("DESCOPE_MANAGEMENT_KEY") or sys.exit("DESCOPE_MANAGEMENT_KEY is required")
     api = Api(a.project, os.environ.get("DESCOPE_BASE_URL", "https://api.descope.com"), key)
 
     if a.command == "drift":

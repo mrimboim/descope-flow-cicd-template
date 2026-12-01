@@ -56,6 +56,7 @@ re-import or block anything it didn't change.
    `workflow_dispatch` only, as the fallback).
 2. Add the new `flows-deploy.yml`, `flows-deploy-staging.yml` (or your UAT caller),
    `flows-open-pr.yml`, `flows-sync-from-target.yml`.
+   Leave the UAT → Prod PR caller as it is until Phase 3.
 3. Leave `ALLOW_FLOW_DELETES_STAGING` unset (deletes refused) for now.
 4. Run **Flows 2 — Deploy: UAT** manually with `flows: all`, `dry_run: true`. Expect every
    flow "already matches git".
@@ -64,7 +65,9 @@ re-import or block anything it didn't change.
 
 ## Phase 3 — switch Production
 
-After a few clean UAT promotions, do the same for Production. Recommended: create a
+After a few clean UAT promotions, do the same for Production, and switch the UAT → Prod
+PR caller to `source_dir: flows/staging` so Prod is promoted from git. Before that, run
+`flowctl drift` against UAT once: anything that differs there would not be carried to Prod. Recommended: create a
 `production` GitHub Environment with required reviewers and set
 `environment_name: production` in the production deploy caller.
 
@@ -90,5 +93,6 @@ whole-project limit.
 | Connector secrets JSON sometimes needed | Never: connectors aren't touched |
 | A flow deleted in Dev stays in UAT/Prod forever | Deletions can be promoted (opt-in, reviewed, blocked if still used as a subflow) |
 | A promoted flow calling a new subflow could break | Subflows are added to the PR automatically and imported first |
+| Prod promotion exports the live UAT project | Prod promotion copies `flows/staging/` from git: Prod gets exactly what was reviewed and deployed to UAT; the PR warns if UAT was edited since |
 | Console hotfix in Prod is silently overwritten by the next promotion | Deploy refuses; PR warns; Flows 0 syncs it into git |
 | `asset:` refs could import as literal text (Oct 20 incident) | Exports use `--no-assets`; deploy refuses any `asset:` ref |

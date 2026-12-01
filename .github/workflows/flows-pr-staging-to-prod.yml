@@ -16,6 +16,10 @@ jobs:
   open-pr:
     uses: ./.github/workflows/flows-open-pr.yml
     with:
+      # Prod is promoted from git, not from the live UAT project: the PR copies
+      # flows/staging/ -> flows/production/, i.e. exactly what was reviewed and
+      # deployed to UAT. STAGING_PROJECT_ID is only used to warn if UAT drifted.
+      source_dir: flows/staging
       source_project_id: ${{ vars.STAGING_PROJECT_ID }}
       target_key: production
       target_label: Production
