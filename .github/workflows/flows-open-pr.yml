@@ -49,6 +49,11 @@ on:
         required: false
         type: boolean
         default: false
+      subflows:
+        description: "Subflows the chosen flows call: 'missing' adds ones not yet in flows/<target_key>/, 'all' also refreshes ones already there, 'none' adds nothing"
+        required: false
+        type: string
+        default: 'missing'
       target_project_id:
         description: 'Optional: target project, to warn in the PR about changes made directly in the target'
         required: false
@@ -176,6 +181,7 @@ jobs:
           TARGET_KEY: ${{ inputs.target_key }}
           ALLOW_DELETE: ${{ inputs.allow_delete }}
           SOURCE_DIR: ${{ inputs.source_dir }}
+          SUBFLOWS: ${{ inputs.subflows }}
         run: |
           set -euo pipefail
           SEL=(--flows "$FLOWS"); [ "$FLOWS" = "all" ] && SEL=(--all)
@@ -184,7 +190,7 @@ jobs:
           # copies the selected flow folders, auto-adds subflows they call that aren't
           # managed yet, and stages deletions; fails (no PR) on unresolvable problems
           python3 scripts/flowctl.py stage "${SRC[@]}" --dir "flows/$TARGET_KEY" \
-            "${SEL[@]}" "${DEL[@]}" --out /tmp/staged.md
+            "${SEL[@]}" "${DEL[@]}" --subflows "$SUBFLOWS" --out /tmp/staged.md
           rm -rf ./_source
 
       # At this point the working tree holds the NEW flow directories while HEAD

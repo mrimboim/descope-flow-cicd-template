@@ -428,7 +428,10 @@ def stage(args):
       (its folder is removed) when --allow-delete is set, otherwise it's an error
     - --all mirrors the source; with --allow-delete, managed flows that are gone
       from the source are removed too
-    - subflows a staged flow calls that aren't managed yet are added automatically
+    - subflows (and their subflows, recursively) per --subflows:
+        missing  add the ones not managed in --dir yet (default)
+        all      also refresh managed ones to the source version
+        none     never add; only warn about ones the deploy may not find
     """
     import shutil
     if bool(args.source_snapshot) == bool(args.source_dir):
@@ -447,7 +450,8 @@ def stage(args):
         wanted = {x.strip() for x in args.flows.split(",") if x.strip()}
         gone = wanted - in_src
         wanted -= gone
-    log, errors = [], []
+    log, errors, warnings = [], [], []
+    mode = getattr(args, "subflows", "missing") or "missing"
     for fid in sorted(gone):
         if fid not in managed:
             errors.append(f"`{fid}` is not in the source project and not managed here")
@@ -467,13 +471,22 @@ def stage(args):
         staged.add(fid)
         log.append(f"- `{fid}`" + ("" if fid in wanted else " (added automatically: subflow of a staged flow)"))
         for s in sorted(subflows(convert(dst))):
-            if s in staged or s in managed:
+            if s in staged or s in wanted:
+                continue
+            if mode == "none":
+                if s not in managed:
+                    warnings.append(f"`{fid}` calls subflow `{s}`, which isn't in this PR or in `{d}/`; "
+                                    "the deploy fails unless it already exists in the target")
+                continue
+            if s in managed and mode == "missing":
                 continue
             if s in in_src:
                 queue.append(s)
-            else:
+            elif s not in managed:
                 errors.append(f"`{fid}` calls subflow `{s}`, which doesn't exist in the source")
     text = "### Staged flows\n" + ("\n".join(log) or "- none") + "\n"
+    if warnings:
+        text += "\n### ⚠️ Warnings\n" + "\n".join(f"- {w}" for w in warnings) + "\n"
     if errors:
         text += "\n### ❌ Problems\n" + "\n".join(f"- {e}" for e in errors) + "\n"
     print(text)
@@ -520,6 +533,8 @@ def main():
     ap.add_argument("--project")
     ap.add_argument("--source-snapshot", help="stage: path of a `descope project snapshot export`")
     ap.add_argument("--source-dir", help="stage: another managed flows dir in git, e.g. flows/staging")
+    ap.add_argument("--subflows", choices=["missing", "all", "none"], default="missing",
+                    help="stage: which called subflows to include (default: missing)")
     ap.add_argument("--out", help="stage: write the markdown log here")
     ap.add_argument("--dir", required=True, help="managed flows dir, e.g. flows/production")
     ap.add_argument("--before")

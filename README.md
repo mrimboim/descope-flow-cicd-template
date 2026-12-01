@@ -46,7 +46,12 @@ flows come from depends on the hop:
 
 Staging also:
 
-- **adds subflows automatically** when a chosen flow calls a subflow that isn't managed yet;
+- **handles subflows** the chosen flows call, recursively, per the `subflows` option:
+  - `missing` (default): adds subflows not promoted to this environment yet;
+  - `all`: also updates subflows already promoted to their source version. Use it when a
+    parent flow depends on a subflow change. Other flows calling that subflow get the change too;
+  - `none`: adds nothing and lists in the PR any subflow the deploy may not find.
+    The deploy still refuses to import a flow whose subflow is missing in the target;
 - **stages deletions** when `allow_delete` is ticked and a chosen flow no longer exists in
   the source (with `flows: all`, any managed flow gone from the source);
 - **warns in the PR** if the target has changes that aren't in git (see *Drift* below).

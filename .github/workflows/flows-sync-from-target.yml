@@ -52,7 +52,7 @@ jobs:
             FLOWS="$(find "flows/$TARGET" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort | paste -sd, -)"
           fi
           python3 scripts/flowctl.py stage --source-snapshot ./_target --dir "flows/$TARGET" \
-            --flows "$FLOWS" --out /tmp/staged.md
+            --flows "$FLOWS" --subflows none --out /tmp/staged.md
           rm -rf ./_target
           {
             echo "### Sync \`flows/$TARGET/\` from the live $TARGET project"

@@ -7,6 +7,11 @@ on:
         description: "Comma-separated flow IDs to promote, or 'all'"
         required: true
         default: 'all'
+      subflows:
+        description: "Subflows the chosen flows call: missing = add ones not promoted yet; all = also update ones already promoted; none = don't add any"
+        type: choice
+        options: [ missing, all, none ]
+        default: missing
       allow_delete:
         description: 'Stage deletions of selected flows that no longer exist in the source'
         type: boolean
@@ -25,6 +30,7 @@ jobs:
       target_label: Production
       flows: ${{ inputs.flows }}
       allow_delete: ${{ inputs.allow_delete }}
+      subflows: ${{ inputs.subflows }}
       target_project_id: ${{ vars.PRODUCTION_PROJECT_ID }}
       descope_base_url: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
     secrets:
