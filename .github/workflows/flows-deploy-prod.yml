@@ -20,4 +20,3 @@ jobs:
       descope_base_url: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
     secrets:
       target_management_key: ${{ secrets.PRODUCTION_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY }}
-      connector_secrets: ${{ secrets.PRODUCTION_CONNECTOR_SECRETS }}

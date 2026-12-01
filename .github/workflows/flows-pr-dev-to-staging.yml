@@ -8,6 +8,11 @@ on:
         required: true
         default: 'all'
 
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: write
+
 jobs:
   open-pr:
     uses: ./.github/workflows/flows-open-pr.yml
@@ -19,3 +24,13 @@ jobs:
       descope_base_url: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
     secrets:
       source_management_key: ${{ secrets.DEV_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY }}
+
+  # bot-opened PRs don't trigger pull_request workflows, so check it from here
+  check:
+    needs: open-pr
+    if: ${{ needs.open-pr.outputs.pr_head_sha != '' }}
+    uses: ./.github/workflows/flows-check.yml
+    with:
+      target: staging
+      sha: ${{ needs.open-pr.outputs.pr_head_sha }}
+    secrets: inherit

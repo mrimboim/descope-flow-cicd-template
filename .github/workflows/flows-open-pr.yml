@@ -1,8 +1,11 @@
 name: '[Reusable] Open Flow Promotion PR'
 
 # Step 1 of the PR-gated flow promotion.
-# Exports the chosen flows from SOURCE and commits ONLY those flow files into the
-# tracked directory `flows/<target_key>/`, then opens a pull request. The PR diff
+# Copies the chosen flows into the tracked directory `flows/<target_key>/` and opens
+# a pull request. The flows come either from a live export of a project
+# (`source_project_id`, used for Dev -> Staging, since Dev is built in the console)
+# or from another tracked directory in git (`source_dir`, used for Staging ->
+# Production, so Production gets exactly the files reviewed and deployed to Staging). The PR diff
 # shows exactly which flow definitions will change. Nothing is imported here —
 # the deploy workflow (flows-deploy.yml) handles that when the PR is merged.
 #
@@ -18,9 +21,15 @@ on:
   workflow_call:
     inputs:
       source_project_id:
-        description: 'Descope project to export flows FROM'
-        required: true
+        description: 'Descope project to export flows FROM (leave empty when using source_dir)'
+        required: false
         type: string
+        default: ''
+      source_dir:
+        description: 'Copy flows from this tracked directory in git instead (e.g. flows/staging)'
+        required: false
+        type: string
+        default: ''
       target_key:
         description: "Target slug; flows are committed under flows/<target_key>/ (e.g. staging, production)"
         required: true
@@ -60,10 +69,14 @@ on:
         required: false
         type: string
         default: 'v0.8.14'
+    outputs:
+      pr_head_sha:
+        description: 'Head commit of the opened/updated PR (empty if no PR)'
+        value: ${{ jobs.open-pr.outputs.pr_head_sha }}
     secrets:
       source_management_key:
-        description: 'A management key with access to the source project'
-        required: true
+        description: 'A management key with access to the source project (not needed with source_dir)'
+        required: false
 
 permissions:
   contents: write
@@ -73,9 +86,25 @@ jobs:
   open-pr:
     name: 'Open PR for flows/${{ inputs.target_key }}'
     runs-on: ubuntu-latest
+    outputs:
+      pr_head_sha: ${{ steps.cpr.outputs.pull-request-head-sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # Re-running while a promotion PR is open would replace that PR's contents,
+      # silently dropping the flows it was promoting.
+      - name: Stop if a promotion PR for this target is already open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: descope/promote-flows-${{ inputs.target_key }}
+        run: |
+          set -euo pipefail
+          PR="$(gh pr list -R "${{ github.repository }}" --head "$BRANCH" --state open --json url -q '.[0].url')"
+          if [ -n "$PR" ]; then
+            echo "::error::A promotion PR for ${{ inputs.target_key }} is already open: $PR. Merge or close it first, or add flows to it by hand."
+            exit 1
+          fi
 
       - name: Install Descope CLI
         uses: descope/descopecli/.github/actions/install@main
@@ -83,6 +112,7 @@ jobs:
           version: ${{ inputs.descopecli_version }}
 
       - name: Export flows from source project
+        if: ${{ inputs.source_dir == '' }}
         env:
           DESCOPE_MANAGEMENT_KEY: ${{ secrets.source_management_key }}
           DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
@@ -91,7 +121,8 @@ jobs:
           echo "Exporting snapshot from SOURCE project ${{ inputs.source_project_id }}"
           rm -rf ./_source
           mkdir -p ./_source
-          descope project snapshot export "${{ inputs.source_project_id }}" --path ./_source
+          # --no-assets keeps images inline; `asset:` references import as plain text
+          descope project snapshot export "${{ inputs.source_project_id }}" --path ./_source --no-assets
           if [ ! -d ./_source/flows ]; then
             echo "::error::Source snapshot has no flows directory — nothing to promote"
             exit 1
@@ -103,15 +134,19 @@ jobs:
         env:
           FLOWS: ${{ inputs.flows }}
           TARGET_KEY: ${{ inputs.target_key }}
+          SOURCE_DIR: ${{ inputs.source_dir }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           DEST="flows/${TARGET_KEY}"
+          SRC="${SOURCE_DIR:-./_source/flows}"
+          SRC="${SRC%/}"
+          if [ ! -d "$SRC" ]; then echo "::error::$SRC does not exist"; exit 1; fi
           mkdir -p "$DEST"
 
           if [ "$FLOWS" = "all" ]; then
             echo "Staging ALL flows from source into $DEST"
-            for d in ./_source/flows/*/; do
+            for d in "$SRC"/*/; do
               name="$(basename "$d")"
               echo "  - $name"
               rm -rf "$DEST/$name"
@@ -122,13 +157,13 @@ jobs:
             for raw in "${IDS[@]}"; do
               id="$(echo "$raw" | xargs)"
               [ -z "$id" ] && continue
-              if [ ! -d "./_source/flows/$id" ]; then
-                echo "::error::Flow '$id' not found in source project ${{ inputs.source_project_id }}"
+              if [ ! -d "$SRC/$id" ]; then
+                echo "::error::Flow '$id' not found in ${SOURCE_DIR:-source project ${{ inputs.source_project_id }}}"
                 exit 1
               fi
               echo "  - $id"
               rm -rf "$DEST/$id"
-              cp -R "./_source/flows/$id" "$DEST/$id"
+              cp -R "$SRC/$id" "$DEST/$id"
             done
           fi
 
@@ -192,7 +227,7 @@ jobs:
         env:
           TARGET_KEY: ${{ inputs.target_key }}
           TARGET_LABEL: ${{ inputs.target_label || inputs.target_key }}
-          SOURCE_PROJECT: ${{ inputs.source_project_id }}
+          SOURCE: ${{ inputs.source_dir != '' && format('`{0}` in git', inputs.source_dir) || format('project `{0}`', inputs.source_project_id) }}
           FLOWS: ${{ inputs.flows }}
           INLINE: ${{ inputs.visual_diffs && inputs.inline_pr_images }}
           REPO: ${{ github.repository }}
@@ -202,16 +237,18 @@ jobs:
           cat > "$BODY" << EOF
           ### Flow promotion
 
-          - **Source project:** \`$SOURCE_PROJECT\`
+          - **Source:** $SOURCE
           - **Target:** \`$TARGET_LABEL\`
           - **Flows:** \`$FLOWS\`
 
           This PR updates the managed flow set under \`flows/$TARGET_KEY/\`.
           The diff below is exactly which flow definitions will change.
 
-          On merge, the **Flows 2 — Deploy** workflow exports a fresh snapshot of the
-          target, swaps these flows in, validates, and imports — leaving connectors and
-          all other settings in place.
+          The **Flows — Check** status on this PR confirms every flow can be imported
+          into the target (connectors and roles exist there by name, subflows exist, no
+          \`asset:\` references, under 4 MiB). On merge, **Flows 2 — Deploy** imports
+          every flow in \`flows/$TARGET_KEY/\` one at a time. Connectors, styles and all
+          other settings in the target are left alone.
           EOF
 
           if [ "$INLINE" = "true" ]; then
@@ -234,7 +271,13 @@ jobs:
             done
           fi
 
+      # create-pull-request fails if a path in add-paths doesn't exist, which happens
+      # when every promoted flow is new (no visual diffs) or visual diffs are off
+      - name: Ensure flow-diffs folder exists
+        run: mkdir -p "flow-diffs/${{ inputs.target_key }}" && touch "flow-diffs/${{ inputs.target_key }}/.gitkeep"
+
       - name: Create Pull Request
+        id: cpr
         uses: peter-evans/create-pull-request@v6
         with:
           branch: descope/promote-flows-${{ inputs.target_key }}

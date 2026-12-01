@@ -3,9 +3,10 @@
 A clean, ready-to-use template for managing a Descope project with GitHub Actions.
 It provides two capabilities:
 
-1. **Flow promotion (PR-gated):** promote flows Dev → Staging → Production **without
-   overwriting the target project's connectors or other settings**. Every promotion
-   goes through a reviewable pull request before anything is imported.
+1. **Flow promotion (PR-gated):** promote flows Dev → Staging → Production one flow at a
+   time, **without touching the target project's connectors, styles or other settings**.
+   Every promotion goes through a reviewable, pre-checked pull request before anything is
+   imported.
 2. **Standard snapshot CI/CD:** the original Descope template workflows for exporting
    a full project snapshot to a PR and importing it into production on merge.
 
@@ -18,77 +19,75 @@ It provides two capabilities:
 
 ## Flow promotion (Dev → Staging → Production)
 
-### Why this exists
+### How it works
 
-Importing a single flow directly into another project breaks its connector references —
-the source flow carries the *source* project's connector IDs, which don't exist in the
-target, so the connector steps get deselected on import.
+Flows are imported **one at a time** with Descope's flow endpoint (`POST /v1/mgmt/flow`).
+It maps each flow's connectors and roles onto the target project's own connectors and roles
+**by name**, and it touches nothing else: connectors, their secrets, styles, settings and
+flows outside `flows/<env>/` stay as they are. There is no whole-project import, so there is
+no 4 MiB project-size limit (only a per-flow one) and no connector secrets to supply.
 
-A **full project snapshot import** runs Descope's reference-mapping pass and rebinds
-connector references correctly — but it also carries everything else (connectors,
-settings, etc.) from the source, which you do **not** want to push downstream.
+The endpoint doesn't fail when it can't map something. A connector missing from the target
+keeps the source's ID, a missing role is silently dropped, and a call to a missing subflow is
+accepted. So every flow is **checked before anything is written** (`scripts/flows.py`):
 
-This pipeline imports the **target's own snapshot** with only the **flows swapped in**.
-The mapping pass runs (so connector references rebind onto the target's connectors), and
-nothing else in the target changes.
+| Check | If it fails |
+| --- | --- |
+| every connector the flow uses exists in the target, **by name** | create it there with the same name |
+| every role the flow assigns exists in the target, by name | create it there with the same name |
+| every subflow it calls is in the target or in `flows/<env>/` | promote the subflow too |
+| no `asset:` references (they would import as plain text) | re-export the source with `--no-assets` (Flows 1 does this) |
+| the flow is under 4 MiB | split the flow |
+| every connector / role step is listed in the flow's references | re-export the flow from its source |
 
 ### The two-step, PR-gated model
 
-**Step 1 — Open PR** (`Flows 1 — Open PR: …`, run manually): exports the chosen flows
-from the source project and commits **only those flow files** into `flows/<target>/`,
-then opens a pull request. The PR diff is exactly which flow definitions will change.
-Nothing is imported yet.
+**Step 1 — Open PR** (`Flows 1 — Open PR: …`, run manually) copies **only the chosen flows**
+into `flows/<env>/` and opens a pull request. The PR diff is exactly which flow definitions
+will change. Nothing is imported yet.
 
-**Step 2 — Deploy** (`Flows 2 — Deploy: …`, runs automatically on merge): when the PR
-merges to `main`, this exports a fresh snapshot of the target, overlays the merged flows
-from `flows/<target>/`, validates, and imports. If validation fails (broken reference /
-missing secret) it aborts and imports nothing.
+- **Dev → Staging** copies from a live export of the Dev project. Dev is where flows are
+  built in the console, so this is where they first enter git.
+- **Staging → Production** copies from `flows/staging/` **in git**, not from the live Staging
+  project, so Production gets exactly what was reviewed and deployed to Staging. A flow that
+  was never promoted to Staging can't be promoted to Production.
+- Right after opening the PR, the checks above run against the target and post a
+  **"Flows check: staging"** / **"Flows check: production"** status on the PR. If a check
+  fails, the status is red and says why. Make these statuses required (setup step 4) so a PR
+  that would fail to deploy can't be merged. PRs people edit by hand get the same status.
+- Only one promotion PR per environment can be open at a time. Running Flows 1 again while one
+  is open fails with a link to it, instead of silently replacing its contents.
+
+**Step 2 — Deploy** (`Flows 2 — Deploy: …`, runs automatically on merge) checks and then
+imports **every flow in `flows/<env>/`**, subflows first. If any check fails, nothing is
+imported and the run says what to fix; once it's fixed, re-run the deploy. Because the whole
+folder is imported each time, the environment always ends up matching git, and a flow whose
+earlier deploy failed is picked up by the next one. Deploys to the same environment run one at
+a time.
 
 ```
-Dev ──[Flows 1: Open PR]──▶ PR (flows/staging/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Staging
-Staging ──[Flows 1: Open PR]──▶ PR (flows/production/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Production
+Dev ──[Flows 1: Open PR]──▶ PR (flows/staging/ diff, checked) ──merge──▶ [Flows 2: Deploy] ──▶ Staging
+flows/staging/ ──[Flows 1: Open PR]──▶ PR (flows/production/ diff, checked) ──merge──▶ [Flows 2: Deploy] ──▶ Production
 ```
 
-The tracked directories `flows/staging/` and `flows/production/` are the managed flow set
-for each environment. The deploy step only **adds/updates** those flows in the target; it
-never deletes other flows, and it never touches connectors.
+### Things to know
 
-### How secrets work
-
-The key idea: **snapshots are "config without secrets."** When Descope exports a snapshot,
-it includes the *configuration* of connectors, OAuth providers, and outbound apps (names,
-URLs, auth type, etc.) but **strips out the secret values** (API keys, client secrets,
-bearer tokens). Secrets are never written to an export, a git repo, or a CI log. So every
-snapshot is structurally complete but has "holes" where the secret values would go.
-
-At import time, Descope fills those holes in this order of precedence:
-
-1. **Already present in the target → preserved.** If the connector already exists in the
-   destination project with its secret set, import keeps it — it does **not** blank it
-   out. This is the case that matters here: the deploy step imports the target's own
-   snapshot, so every connector already exists with its secret and they all stay put. In
-   the normal case you supply **no** secrets.
-2. **Supplied at import time → used / overrides.** You can pass secret values via
-   `inputSecrets` (API) / `--secrets-input` (CLI), for secrets that are *new* to the
-   target or a deliberate rotation.
-3. **Needed but absent and not supplied → flagged as missing.** `validate` returns a
-   `missingSecrets` list and the deploy aborts with the exact template to fill.
-
-#### The secrets-input format
-
-```json
-{
-  "connector-<connectorId>": { "name": "My HTTP Connector", "secrets": { "bearerToken": "..." } },
-  "oauthprovider-<id>":      { "name": "Google",            "secrets": { "clientSecret": "..." } },
-  "outboundapp-<id>":        { "name": "My Outbound App",   "secrets": { "clientSecret": "..." } }
-}
-```
-
-That JSON lives in the `STAGING_CONNECTOR_SECRETS` / `PRODUCTION_CONNECTOR_SECRETS` GitHub
-secret; the deploy workflow passes it as `--secrets-input` to both `validate` and `import`.
-You usually leave these empty — because the deploy re-imports the target's own snapshot,
-existing secrets are preserved. Only populate them if a promoted flow introduces a
-brand-new connector.
+- **Console edits in Staging or Production are overwritten** on the **next deploy to that
+  environment**, whichever flows that deploy's PR changed, because every deploy re-imports the
+  whole folder. Make changes in Dev and promote them. If a hotfix has to go straight into
+  Production, make the same change in Dev right after and promote it, or it will be undone.
+- **Renaming:** change the flow's display name and keep its ID. Apps load flows by ID
+  (`flowId="sign-up-or-in"`), so a new ID breaks every app that uses the old one.
+- **Deleting:** removing a flow's folder only stops managing it; the flow stays in the
+  environment. Delete it in the console as well. A flow other flows still call as a subflow
+  must stay.
+- **Rolling back:** revert the promotion commit in a PR and merge it. The deploy re-imports
+  the previous version.
+- **`flows: all`** from Dev promotes **every** flow in Dev, including experiments. Prefer a
+  list of flow IDs.
+- If one flow can't be imported (say a connector is missing in Production), every deploy to
+  that environment fails until it's fixed: create the missing item and re-run, or revert that
+  flow's promotion.
 
 ---
 
@@ -115,8 +114,6 @@ brand-new connector.
 | `DEV_MANAGEMENT_KEY` | optional | Management key scoped to dev |
 | `STAGING_MANAGEMENT_KEY` | optional | Management key scoped to staging |
 | `PRODUCTION_MANAGEMENT_KEY` | optional | Management key scoped to production |
-| `STAGING_CONNECTOR_SECRETS` | optional | Connector secrets JSON for staging (see "How secrets work") |
-| `PRODUCTION_CONNECTOR_SECRETS` | optional | Connector secrets JSON for production |
 
 If one key reaches all projects, just set `MANAGEMENT_KEY`. You can find a project's ID in
 [Project Settings](https://app.descope.com/settings/project) and create a management key in
@@ -127,11 +124,16 @@ If one key reaches all projects, just set `MANAGEMENT_KEY`. You can find a proje
 `Settings → Actions → General → Workflow permissions`: enable **Read and write permissions**
 and check **Allow GitHub Actions to create and approve pull requests**.
 
-### 4. Require review before merge (this is the approval gate)
+### 4. Require review and the flow checks before merge (this is the approval gate)
 
-`Settings → Branches` (ruleset or branch protection) on `main`: require a pull request and
-at least one approving review before merging. This is what enforces "must be approved" — the
-deploy only runs after the PR merges.
+`Settings → Branches` (ruleset or branch protection) on `main`:
+
+- require a pull request and at least one approving review before merging;
+- require the status checks **`Flows check: staging`** and **`Flows check: production`**
+  (they appear in the list after the first promotion PR has run).
+
+Without this, a PR with a red check can still be merged; its deploy then fails without
+writing anything, and every later deploy to that environment fails until it's fixed.
 
 > Optional extra gate: create a `production` Environment with required reviewers and set
 > `environment_name: production` in `flows-deploy-prod.yml` to also gate the import step.
@@ -142,23 +144,15 @@ deploy only runs after the PR merges.
 
 1. **Actions → Flows 1 — Open PR: Dev → Staging → Run workflow.**
    - **flows** — a single flow ID, a comma-separated list (e.g. `sign-up-or-in,reset-password`), or `all`.
-2. A PR is opened against `main` with the flow diff under `flows/staging/`. Review it.
+2. A PR is opened against `main` with the flow diff under `flows/staging/` and a
+   **Flows check: staging** status. Review it; if the check is red, fix what it says first.
 3. Approve & merge. **Flows 2 — Deploy: Staging** runs automatically and imports into staging.
-4. To go to production, repeat with **Flows 1 — Open PR: Staging → Production**, review the
-   `flows/production/` diff, merge, and **Flows 2 — Deploy: Production** imports into prod.
+4. To go to production, run **Flows 1 — Open PR: Staging → Production** with the same flow
+   IDs. It copies them from `flows/staging/` in git; review, merge, and **Flows 2 — Deploy:
+   Production** imports into prod.
 
 Tip: find flow IDs with `descope flow list -j` against the source project, or read them from
 the `flows/<target>/` directory once it exists.
-
-### ⚠️ Validate this before relying on it
-
-The reference-mapping in the deploy step rebinds a promoted flow onto the target's
-connectors **by matching connector names**. This works cleanly when the same connector has
-the **same name** across dev / staging / production (the normal case when environments share
-snapshot lineage). Before trusting this for production, do one dry run: promote a single
-flow that uses a connector dev → staging, merge, then open it in the staging console and
-confirm the connector step is still wired up. If `validate` reports a broken reference, the
-connector names differ between environments — align them and re-run.
 
 ---
 
@@ -183,9 +177,10 @@ in place.
 | Workflow | Purpose |
 | --- | --- |
 | `flows-pr-dev-to-staging.yml` | Step 1: open a PR promoting flows dev → staging |
-| `flows-pr-staging-to-prod.yml` | Step 1: open a PR promoting flows staging → production |
+| `flows-pr-staging-to-prod.yml` | Step 1: open a PR promoting flows staging → production (from git) |
 | `flows-deploy-staging.yml` | Step 2: import merged flows into staging |
 | `flows-deploy-prod.yml` | Step 2: import merged flows into production |
+| `flows-check.yml` | Checks a PR's flows against the target and posts the "Flows check" status |
 | `flows-open-pr.yml` | Reusable engine for Step 1 |
 | `flows-deploy.yml` | Reusable engine for Step 2 |
 | `update-staging.yml` | Full-snapshot export of staging → PR |
@@ -193,6 +188,6 @@ in place.
 | `create-pullreq.yml` | Reusable full-snapshot export → PR |
 | `manual-pullreq.yml` | Example: manual full-snapshot export |
 
-The flow workflows use the Descope CLI directly (via `descope/descopecli`'s `install`
-action) because the swap step needs to modify the `flows/` directory between export and
-import. The snapshot workflows use Descope's published `export` / `import` composite actions.
+The flow workflows install the Descope CLI (via `descope/descopecli`'s `install` action) for
+exports and `descope flow convert`; imports go through `scripts/flows.py`, which needs only
+Python 3. The snapshot workflows use Descope's published `export` / `import` composite actions.

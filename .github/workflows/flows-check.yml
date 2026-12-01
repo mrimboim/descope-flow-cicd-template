@@ -1,0 +1,86 @@
+name: 'Flows — Check'
+
+# Checks that every flow in flows/<target>/ can be imported into that environment
+# (connectors and roles exist there by name, called subflows exist, no `asset:`
+# references, under 4 MiB), without writing anything, and posts the result on the
+# PR as the commit status "Flows check: <target>". Require that status in main's
+# branch protection so a PR that would fail to deploy can't be merged.
+#
+# Two ways in:
+#  - Flows 1 (Open PR) calls this right after opening the promotion PR. PRs opened
+#    with the built-in GITHUB_TOKEN don't trigger pull_request workflows, so the
+#    bot's PRs would otherwise never be checked.
+#  - pull_request: someone pushes their own change to flows/staging|production.
+
+on:
+  pull_request:
+    paths:
+      - 'flows/staging/**'
+      - 'flows/production/**'
+  workflow_call:
+    inputs:
+      target:
+        description: 'staging or production'
+        required: true
+        type: string
+      sha:
+        description: 'PR head commit to check and post the status on'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  check:
+    name: 'Check flows/${{ matrix.target }}'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.target && format('["{0}"]', inputs.target) || '["staging","production"]') }}
+    env:
+      SHA: ${{ inputs.sha || github.event.pull_request.head.sha }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Does this PR change flows/${{ matrix.target }}?
+        id: changed
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          if [ -n "$BASE" ] && git diff --quiet "$BASE" HEAD -- "flows/$TARGET"; then
+            echo "No changes under flows/$TARGET; nothing to check."
+          else
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Descope CLI
+        if: steps.changed.outputs.yes == 'true'
+        uses: descope/descopecli/.github/actions/install@main
+        with:
+          version: v0.8.14
+
+      - name: Check flows against ${{ matrix.target }}
+        id: check
+        if: steps.changed.outputs.yes == 'true'
+        env:
+          DESCOPE_BASE_URL: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
+          DESCOPE_MANAGEMENT_KEY: ${{ matrix.target == 'production' && (secrets.PRODUCTION_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY) || (secrets.STAGING_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY) }}
+          PROJECT_ID: ${{ matrix.target == 'production' && vars.PRODUCTION_PROJECT_ID || vars.STAGING_PROJECT_ID }}
+        run: python3 scripts/flows.py check --project "$PROJECT_ID" --dir "flows/$TARGET"
+
+      - name: Post "Flows check" status on the PR
+        if: always() && steps.changed.outputs.yes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.check.outcome }}
+        run: |
+          if [ "$OUTCOME" = "success" ]; then STATE=success; DESC="All flows can be imported"; else STATE=failure; DESC="Some flows can't be imported; see the run summary"; fi
+          gh api "repos/${{ github.repository }}/statuses/$SHA" -f state="$STATE" \
+            -f context="Flows check: $TARGET" -f description="$DESC" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
