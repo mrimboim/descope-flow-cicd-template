@@ -6,3 +6,4 @@ __MACOSX
 # Temp dirs used by the flow-promotion workflows
 _source/
 _target/
+__pycache__/

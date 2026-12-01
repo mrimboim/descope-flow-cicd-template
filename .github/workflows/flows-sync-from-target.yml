@@ -1,0 +1,74 @@
+name: 'Flows 0 — Sync from target (capture console changes)'
+
+# When someone changes a managed flow directly in Staging/Production (a console
+# hotfix), git no longer matches the target and the next deploy of that flow is
+# blocked by the drift check. This workflow pulls the live flows back into
+# `flows/<target>/` and opens a PR, so the change is reviewed and recorded.
+# Merging it triggers Flows 2, which sees the target already matches and skips.
+#
+# The hotfix is NOT in the lower environment yet. Port it back there (e.g. make the
+# same change in Dev), or the next promotion from below will show it being removed
+# in the PR diff.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Which environment to sync from'
+        type: choice
+        options: [ staging, production ]
+        default: production
+      flows:
+        description: "'managed' (every flow already in flows/<target>/) or a comma-separated list of flow IDs"
+        required: true
+        default: 'managed'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Descope CLI
+        uses: descope/descopecli/.github/actions/install@main
+        with:
+          version: v0.8.14
+
+      - name: Export target and stage its flows into git
+        env:
+          TARGET: ${{ inputs.target }}
+          FLOWS: ${{ inputs.flows }}
+          DESCOPE_BASE_URL: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
+          DESCOPE_MANAGEMENT_KEY: ${{ inputs.target == 'production' && (secrets.PRODUCTION_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY) || (secrets.STAGING_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY) }}
+          PROJECT_ID: ${{ inputs.target == 'production' && vars.PRODUCTION_PROJECT_ID || vars.STAGING_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          descope project snapshot export "$PROJECT_ID" --path ./_target --no-assets
+          if [ "$FLOWS" = "managed" ]; then
+            FLOWS="$(find "flows/$TARGET" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort | paste -sd, -)"
+          fi
+          python3 scripts/flowctl.py stage --source-snapshot ./_target --dir "flows/$TARGET" \
+            --flows "$FLOWS" --out /tmp/staged.md
+          rm -rf ./_target
+          {
+            echo "### Sync \`flows/$TARGET/\` from the live $TARGET project"
+            echo ""
+            echo "The diff below is what was changed directly in $TARGET (outside git)."
+            echo "Merging records it in git; port it to the lower environment as well."
+            echo ""
+            cat /tmp/staged.md
+          } > /tmp/body.md
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: descope/sync-flows-${{ inputs.target }}
+          delete-branch: true
+          add-paths: flows/${{ inputs.target }}
+          commit-message: 'Sync flows from ${{ inputs.target }}'
+          title: 'Sync flows from ${{ inputs.target }} (changes made outside git)'
+          body-path: /tmp/body.md

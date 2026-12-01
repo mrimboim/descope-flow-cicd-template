@@ -1,0 +1,40 @@
+name: 'Flows — Drift check'
+
+# Read-only. Compares every managed flow in git with what is live in each target
+# and fails (so the run shows red / notifies) if someone changed a managed flow
+# outside git. Fix with "Flows 0 — Sync from target" or by re-promoting.
+
+on:
+  schedule:
+    - cron: '0 13 * * 1-5'   # weekdays 13:00 UTC
+  workflow_dispatch:
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: staging
+            project_var: STAGING_PROJECT_ID
+            key_secret: STAGING_MANAGEMENT_KEY
+          - target: production
+            project_var: PRODUCTION_PROJECT_ID
+            key_secret: PRODUCTION_MANAGEMENT_KEY
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Descope CLI
+        uses: descope/descopecli/.github/actions/install@main
+        with:
+          version: v0.8.14
+
+      - name: Compare git with ${{ matrix.target }}
+        if: ${{ hashFiles(format('flows/{0}/**', matrix.target)) != '' }}
+        env:
+          DESCOPE_BASE_URL: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
+          DESCOPE_MANAGEMENT_KEY: ${{ secrets[matrix.key_secret] || secrets.MANAGEMENT_KEY }}
+        run: |
+          python3 scripts/flowctl.py drift --project "${{ vars[matrix.project_var] }}" \
+            --dir "flows/${{ matrix.target }}" --show-unmanaged --fail-on-drift

@@ -2,11 +2,12 @@ name: '[Reusable] Deploy Promoted Flows'
 
 # Step 2 of the PR-gated flow promotion. Runs after a promotion PR merges.
 #
-# Per-flow deploy: each changed flow under `flows/<target_key>/` is imported on its
-# own with POST /v1/mgmt/flow (SetFlow), which rebinds connector and role references
-# onto the target's entities by name. The target's snapshot is never exported or
-# re-imported, so nothing else in the target is touched and the 4 MiB snapshot
-# request limit only applies per flow. See scripts/deploy-flows.sh.
+# Per-flow deploy (scripts/flowctl.py): every flow the merge added, changed or
+# removed under `flows/<target_key>/` is planned and checked first, then imported
+# on its own with POST /v1/mgmt/flow (SetFlow), which rebinds connector and role
+# references onto the target's entities by name. Subflows are imported before the
+# flows that call them; deletions run last. If any check fails nothing is written.
+# The target's snapshot is never exported or re-imported.
 
 on:
   workflow_call:
@@ -20,12 +21,22 @@ on:
         required: true
         type: string
       flows:
-        description: "'changed' (flows changed by the triggering push), 'all', or a comma-separated list of flow IDs"
+        description: "'changed' (what the triggering push changed), 'all', or a comma-separated list of flow IDs"
         required: false
         type: string
         default: 'changed'
       dry_run:
-        description: 'Run the pre-flight check only; import nothing'
+        description: 'Plan and check only; write nothing'
+        required: false
+        type: boolean
+        default: false
+      allow_delete:
+        description: 'Delete target flows whose folder was removed from git'
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: 'Overwrite/delete even if the target was changed outside git (console edits are lost)'
         required: false
         type: boolean
         default: false
@@ -58,51 +69,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 0   # drift check compares against the flow's git history
 
       - name: Install Descope CLI
         uses: descope/descopecli/.github/actions/install@main
         with:
           version: ${{ inputs.descopecli_version }}
 
-      - name: Select flows to deploy
-        id: select
+      - name: Plan, check and apply
         env:
-          TARGET_KEY: ${{ inputs.target_key }}
+          DESCOPE_MANAGEMENT_KEY: ${{ secrets.target_management_key }}
+          DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
           FLOWS: ${{ inputs.flows }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          DIR="flows/${TARGET_KEY}"
-          if [ "$FLOWS" = "all" ]; then
-            IDS="$(find "$DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)"
-          elif [ "$FLOWS" = "changed" ]; then
+          if [ "$FLOWS" = "changed" ]; then
             if [ -z "${BEFORE:-}" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
-              echo "::error::No previous commit to diff against; re-run with flows=all or a list"
+              echo "::error::No previous commit to diff against; run manually with flows=all or a list"
               exit 1
             fi
-            IDS="$(git diff --name-only "$BEFORE" "$AFTER" -- "$DIR" \
-              | awk -F/ 'NF>=3 {print $3}' | sort -u \
-              | while read -r id; do [ -d "$DIR/$id" ] && echo "$id"; done || true)"
-            # Flows deleted from git are reported but NOT deleted from the target.
-            git diff --name-only --diff-filter=D "$BEFORE" "$AFTER" -- "$DIR" \
-              | awk -F/ 'NF>=3 {print $3}' | sort -u \
-              | while read -r id; do [ -d "$DIR/$id" ] || echo "::warning::Flow '$id' was removed from git; it is NOT deleted from the target"; done || true
+            SEL=(--before "$BEFORE" --after "$AFTER")
+          elif [ "$FLOWS" = "all" ]; then
+            SEL=(--all)
           else
-            IDS="$(echo "$FLOWS" | tr ',' '\n' | xargs -n1)"
+            SEL=(--flows "$FLOWS")
           fi
-          echo "Flows to deploy:"; echo "${IDS:-<none>}"
-          { echo "ids<<EOF"; echo "$IDS"; echo "EOF"; } >> "$GITHUB_OUTPUT"
-
-      - name: Pre-flight and import (SetFlow per flow)
-        if: ${{ steps.select.outputs.ids != '' }}
-        env:
-          DESCOPE_MANAGEMENT_KEY: ${{ secrets.target_management_key }}
-          DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          IDS: ${{ steps.select.outputs.ids }}
-        run: |
-          set -euo pipefail
-          # shellcheck disable=SC2086
-          bash scripts/deploy-flows.sh "${{ inputs.target_project_id }}" "flows/${{ inputs.target_key }}" $IDS
+          OPTS=()
+          [ "${{ inputs.allow_delete }}" = "true" ] && OPTS+=(--allow-delete)
+          [ "${{ inputs.force }}" = "true" ] && OPTS+=(--force-drift)
+          CMD=apply; [ "${{ inputs.dry_run }}" = "true" ] && CMD=plan
+          python3 scripts/flowctl.py "$CMD" --project "${{ inputs.target_project_id }}" \
+            --dir "flows/${{ inputs.target_key }}" "${SEL[@]}" "${OPTS[@]}"

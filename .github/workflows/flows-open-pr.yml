@@ -35,6 +35,16 @@ on:
         required: true
         type: string
         default: 'all'
+      allow_delete:
+        description: 'Stage deletions: a selected flow that no longer exists in the source (or, with all, any managed flow gone from the source) is removed'
+        required: false
+        type: boolean
+        default: false
+      target_project_id:
+        description: 'Optional: target project, to warn in the PR about changes made directly in the target'
+        required: false
+        type: string
+        default: ''
       visual_diffs:
         description: 'Generate visual flow diff images and commit them into the PR'
         required: false
@@ -64,6 +74,9 @@ on:
       source_management_key:
         description: 'A management key with access to the source project'
         required: true
+      target_management_key:
+        description: 'Optional: management key for target_project_id (drift warning only, read-only use)'
+        required: false
 
 permissions:
   contents: write
@@ -99,42 +112,37 @@ jobs:
           echo "Flows available in source:"
           ls -1 ./_source/flows
 
-      - name: Sync selected flows into tracked directory
+      - name: Check the target for changes made outside git
+        id: drift
+        if: ${{ inputs.target_project_id != '' }}
+        continue-on-error: true
         env:
+          DESCOPE_MANAGEMENT_KEY: ${{ secrets.target_management_key }}
+          DESCOPE_BASE_URL: ${{ inputs.descope_base_url }}
           FLOWS: ${{ inputs.flows }}
           TARGET_KEY: ${{ inputs.target_key }}
         run: |
+          set -uo pipefail
+          SEL=(); [ "$FLOWS" != "all" ] && SEL=(--flows "$FLOWS")
+          python3 scripts/flowctl.py drift --project "${{ inputs.target_project_id }}" \
+            --dir "flows/$TARGET_KEY" "${SEL[@]}" > /tmp/drift.md || true
+          cat /tmp/drift.md
+          if grep -q '\*\*differs\*\*' /tmp/drift.md; then echo "drifted=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Stage selected flows into tracked directory
+        env:
+          FLOWS: ${{ inputs.flows }}
+          TARGET_KEY: ${{ inputs.target_key }}
+          ALLOW_DELETE: ${{ inputs.allow_delete }}
+        run: |
           set -euo pipefail
-          shopt -s nullglob
-          DEST="flows/${TARGET_KEY}"
-          mkdir -p "$DEST"
-
-          if [ "$FLOWS" = "all" ]; then
-            echo "Staging ALL flows from source into $DEST"
-            for d in ./_source/flows/*/; do
-              name="$(basename "$d")"
-              echo "  - $name"
-              rm -rf "$DEST/$name"
-              cp -R "$d" "$DEST/$name"
-            done
-          else
-            IFS=',' read -ra IDS <<< "$FLOWS"
-            for raw in "${IDS[@]}"; do
-              id="$(echo "$raw" | xargs)"
-              [ -z "$id" ] && continue
-              if [ ! -d "./_source/flows/$id" ]; then
-                echo "::error::Flow '$id' not found in source project ${{ inputs.source_project_id }}"
-                exit 1
-              fi
-              echo "  - $id"
-              rm -rf "$DEST/$id"
-              cp -R "./_source/flows/$id" "$DEST/$id"
-            done
-          fi
-
+          SEL=(--flows "$FLOWS"); [ "$FLOWS" = "all" ] && SEL=(--all)
+          DEL=(); [ "$ALLOW_DELETE" = "true" ] && DEL=(--allow-delete)
+          # copies the selected flow folders, auto-adds subflows they call that aren't
+          # managed yet, and stages deletions; fails (no PR) on unresolvable problems
+          python3 scripts/flowctl.py stage --source-snapshot ./_source --dir "flows/$TARGET_KEY" \
+            "${SEL[@]}" "${DEL[@]}" --out /tmp/staged.md
           rm -rf ./_source
-          echo "Managed flows under $DEST:"
-          ls -1 "$DEST"
 
       # At this point the working tree holds the NEW flow directories while HEAD
       # still holds what's currently deployed to the target — exactly the two
@@ -196,6 +204,7 @@ jobs:
           FLOWS: ${{ inputs.flows }}
           INLINE: ${{ inputs.visual_diffs && inputs.inline_pr_images }}
           REPO: ${{ github.repository }}
+          DRIFTED: ${{ steps.drift.outputs.drifted }}
         run: |
           set -euo pipefail
           BODY=/tmp/pr-body.md
@@ -209,10 +218,24 @@ jobs:
           This PR updates the managed flow set under \`flows/$TARGET_KEY/\`.
           The diff below is exactly which flow definitions will change.
 
-          On merge, the **Flows 2 — Deploy** workflow exports a fresh snapshot of the
-          target, swaps these flows in, validates, and imports — leaving connectors and
-          all other settings in place.
+          On merge, **Flows 2 — Deploy** imports each changed flow on its own
+          (\`POST /v1/mgmt/flow\`), rebinding connectors and roles by name, after
+          checking references, subflows and target drift. Nothing else in the target
+          is touched.
           EOF
+
+          cat /tmp/staged.md >> "$BODY"
+          if [ "${DRIFTED:-}" = "true" ]; then
+            {
+              echo ""
+              echo "> [!WARNING]"
+              echo "> The target has changes that are **not in git**. Merging will be blocked by the"
+              echo "> deploy's drift check unless those changes are synced back first"
+              echo "> (**Flows 0 — Sync from target**) or the deploy is re-run with \`force\`."
+              echo ""
+              cat /tmp/drift.md
+            } >> "$BODY"
+          fi
 
           if [ "$INLINE" = "true" ]; then
             shopt -s nullglob

@@ -12,7 +12,11 @@ on:
         required: true
         default: 'all'
       dry_run:
-        description: 'Pre-flight only, import nothing'
+        description: 'Plan and check only, write nothing'
+        type: boolean
+        default: true
+      force:
+        description: 'Overwrite changes made directly in Production (they are lost)'
         type: boolean
         default: false
 
@@ -24,9 +28,13 @@ jobs:
       target_key: production
       flows: ${{ github.event_name == 'workflow_dispatch' && inputs.flows || 'changed' }}
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-      # Set this to 'production' and configure the Environment with required
-      # reviewers if you want an extra approval gate on the import itself
-      # (the merged PR is already the primary gate).
+      force: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
+      # Deleting flows is opt-in per environment: set the repository variable
+      # ALLOW_FLOW_DELETES_PRODUCTION=true. Without it a merged deletion fails the deploy
+      # (nothing is written) until the variable is set and the job is re-run.
+      allow_delete: ${{ vars.ALLOW_FLOW_DELETES_PRODUCTION == 'true' }}
+      # Set this to 'production' and configure the Environment with required reviewers
+      # for an extra approval gate on the import itself.
       environment_name: ''
       descope_base_url: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
     secrets:

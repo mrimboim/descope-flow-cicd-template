@@ -32,46 +32,75 @@ settings in the target are never exported, re-imported or touched.
 
 ### The two-step, PR-gated model
 
-**Step 1 — Open PR** (`Flows 1 — Open PR: …`, run manually): exports the chosen flows
-from the source project and commits **only those flow files** into `flows/<target>/`,
-then opens a pull request. The PR diff is exactly which flow definitions will change.
-Nothing is imported yet.
+**Step 1 — Open PR** (`Flows 1 — Open PR: …`, run manually): exports the source project
+(`--no-assets`), and `scripts/flowctl.py stage` copies **only the chosen flows** into
+`flows/<target>/`, then opens a pull request. The PR diff is exactly which flow
+definitions will change. Nothing is imported yet. Staging also:
 
-**Step 2 — Deploy** (`Flows 2 — Deploy: …`, runs automatically on merge): for every flow
-the merge changed under `flows/<target>/`, `scripts/deploy-flows.sh`:
+- **adds subflows automatically** when a chosen flow calls a subflow that isn't managed yet;
+- **stages deletions** when `allow_delete` is ticked and a chosen flow no longer exists in
+  the source (with `flows: all`, any managed flow gone from the source);
+- **warns in the PR** if the target has changes that aren't in git (see *Drift* below).
 
-1. converts the snapshot folder to a single flow JSON (`descope flow convert`, which puts
-   `references` at the top level where SetFlow reads them);
-2. runs a **pre-flight** against the target: every referenced connector and role must exist
-   by name, every subflow must exist in the target or be part of the same deploy, every
-   connector task must be listed in `references`, and each flow must be under 4 MiB. If
-   anything fails, **nothing is imported**;
-3. imports each flow with SetFlow, then reads it back and checks every connector ID now
-   belongs to the target.
+**Step 2 — Deploy** (`Flows 2 — Deploy: …`, runs automatically on merge):
+`scripts/flowctl.py apply` takes every flow the merge added, changed or removed, plans and
+checks the whole deploy, and only if everything passes:
 
-Run **Flows 2** manually with `dry_run: true` to only run the pre-flight, or with
-`flows: all` / a list to redeploy specific flows.
+1. imports each flow with **SetFlow** — subflows before the flows that call them;
+2. reads each flow back and confirms every connector ID belongs to the target;
+3. deletes removed flows last (only when deletes are allowed for that environment).
+
+Flows already identical to git in the target are skipped, so re-runs are no-ops.
 
 ```
 Dev ──[Flows 1: Open PR]──▶ PR (flows/staging/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Staging
 Staging ──[Flows 1: Open PR]──▶ PR (flows/production/ diff) ──merge──▶ [Flows 2: Deploy] ──▶ Production
+                         ▲                                                   │
+                         └──── [Flows 0: Sync from target] ◀── console hotfix ┘
 ```
 
-The deploy only **adds/updates** flows; it never deletes flows (a flow removed from git is
-reported as a warning) and never touches connectors.
+### What the deploy checks (nothing is written if any fails)
 
-### Why the pre-flight matters
+| Check | Why |
+| --- | --- |
+| Every connector and role the flow references exists in the target **by name** | SetFlow keeps an unmatched connector's source ID (broken at runtime) and silently drops an unmatched role |
+| Every connector step is listed in the flow's `references` | otherwise it can't be remapped at all |
+| Every subflow exists in the target or is part of this deploy, and no remaining flow calls a flow being deleted | SetFlow accepts missing subflows |
+| No `asset:` references | SetFlow stores them as literal text, so images/scriptlets break |
+| Each flow is under 4 MiB | the API request limit, now per flow instead of per project |
+| **Drift**: the target's current version of the flow came from git | otherwise someone changed it in the console and the import would silently overwrite it |
 
-SetFlow does **not** fail on a reference it can't resolve (tested Nov 30, 2026):
+### Drift (changes made directly in Staging/Production)
 
-| Reference in the flow | Exists in target by name | Missing in target |
-| --- | --- | --- |
-| Connector | rebound to target ID | **kept as the source ID** (dangling, fails at runtime) |
-| Role | rebound to target ID | **silently removed** from the step |
-| Subflow | — | accepted as-is |
+A flow is "drifted" when its live version in the target doesn't match **any version of
+that flow in git history** (normalized: connector/role IDs compared by name; positions,
+`componentsVersion` and keys Descope drops on import are ignored). Matching an *older*
+committed version is fine, so rollbacks and re-runs after a failed deploy work.
 
-So connector and role **names** must match across environments, and the pre-flight is what
-turns a silent mismatch into a failed job.
+- **Flows 1** adds a warning to the PR when a flow being promoted has drifted.
+- **Flows 2** refuses to overwrite or delete a drifted flow. Either:
+  - run **Flows 0 — Sync from target** to pull the live flows into git as a PR (review it,
+    merge it, then port the change to the lower environment), or
+  - re-run **Flows 2** manually with `force` to overwrite the console change on purpose.
+- **Flows — Drift check** runs on a schedule and fails if any managed flow drifted.
+- A promoted flow whose ID already exists in the target but was **never deployed from git**
+  is also treated as drift (someone created it in the console). The first time you adopt
+  existing flows, run Flows 2 manually with `force`.
+
+### Deletes, renames, rollback
+
+- **Delete:** delete the flow in the source, run Flows 1 with that flow ID and
+  `allow_delete`; the PR removes its folder. The deploy deletes it only if the repository
+  variable `ALLOW_FLOW_DELETES_STAGING` / `ALLOW_FLOW_DELETES_PRODUCTION` is `true`
+  (otherwise it fails and writes nothing; set the variable and re-run the job).
+- **Rename (display name):** an ordinary change.
+- **Rename (flow ID):** Descope has no ID rename; it is a new flow plus a delete. Promote
+  the new ID, every flow that calls it, and the old ID (with `allow_delete`) **in one PR**.
+  The deploy refuses to delete the old ID while any target flow still calls it.
+- **Rollback:** revert the promotion commit in a PR and merge; the deploy re-imports the
+  previous version.
+- **Failed deploy after merge:** git is ahead of the target. Fix the cause (e.g. create the
+  missing connector) and re-run the failed job, or revert the merge.
 
 ### Secrets
 
@@ -87,7 +116,8 @@ target (same name) before promoting a flow that uses it.
 - There is no transaction across flows. If flow 3 of 5 fails to import, flows 1–2 are
   already live; the job summary lists them.
 - Source flows are exported with `--no-assets`, so images stay inline in the flow JSON
-  rather than as `asset:` references.
+  rather than as `asset:` references (which SetFlow can't resolve).
+- `tests/e2e-scenarios.sh` runs every scenario above against two throwaway projects.
 
 ---
 
@@ -176,7 +206,9 @@ in place.
 | `flows-deploy-staging.yml` | Step 2: import merged flows into staging |
 | `flows-deploy-prod.yml` | Step 2: import merged flows into production |
 | `flows-open-pr.yml` | Reusable engine for Step 1 |
-| `flows-deploy.yml` | Reusable engine for Step 2 (calls `scripts/deploy-flows.sh`) |
+| `flows-deploy.yml` | Reusable engine for Step 2 (calls `scripts/flowctl.py apply`) |
+| `flows-sync-from-target.yml` | Flows 0: pull live flows from Staging/Production back into git as a PR |
+| `flows-drift-check.yml` | Scheduled, read-only: fails if a managed flow was changed outside git |
 | `update-staging.yml` | Full-snapshot export of staging → PR |
 | `deploy-production.yml` | Full-snapshot import into production on merge |
 | `create-pullreq.yml` | Reusable full-snapshot export → PR |

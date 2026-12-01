@@ -7,6 +7,10 @@ on:
         description: "Comma-separated flow IDs to promote, or 'all'"
         required: true
         default: 'all'
+      allow_delete:
+        description: 'Stage deletions of selected flows that no longer exist in the source'
+        type: boolean
+        default: false
 
 jobs:
   open-pr:
@@ -16,6 +20,9 @@ jobs:
       target_key: production
       target_label: Production
       flows: ${{ inputs.flows }}
+      allow_delete: ${{ inputs.allow_delete }}
+      target_project_id: ${{ vars.PRODUCTION_PROJECT_ID }}
       descope_base_url: ${{ vars.DESCOPE_BASE_URL || 'https://api.descope.com' }}
     secrets:
       source_management_key: ${{ secrets.STAGING_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY }}
+      target_management_key: ${{ secrets.PRODUCTION_MANAGEMENT_KEY || secrets.MANAGEMENT_KEY }}
